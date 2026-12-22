@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orbbec DaBai DC1 — Web 摄像头调试台</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot" id="statusDot"></div>
+        <div>
+          <h1>Orbbec DaBai DC1 <span>Web 调试台</span></h1>
+          <p class="subtitle" id="statusText">等待连接摄像头...</p>
+        </div>
+      </div>
+
+      <div class="toolbar-actions">
+        <div class="source-switch" role="group" aria-label="数据源模式">
+          <button id="btnModeSdk" class="chip active">SDK 三流 (Depth/IR/RGB)</button>
+          <button id="btnModeWebrtc" class="chip">WebRTC RGB</button>
+        </div>
+
+        <select id="cameraSelect" title="选择视频设备" class="webrtc-only hidden">
+          <option value="">正在枚举设备...</option>
+        </select>
+
+        <select id="resolutionSelect" title="目标分辨率与帧率" class="webrtc-only hidden">
+          <option value="auto">自动分辨率</option>
+          <option value="640x480@30">640×480 @ 30fps</option>
+          <option value="640x480@60">640×480 @ 60fps</option>
+          <option value="1280x720@30" selected>1280×720 @ 30fps</option>
+          <option value="1280x720@60">1280×720 @ 60fps</option>
+          <option value="1920x1080@30">1920×1080 @ 30fps</option>
+          <option value="1280x480@30">1280×480 (双目并排)</option>
+          <option value="2560x720@30">2560×720 (双目并排)</option>
+        </select>
+
+        <button id="btnSdkConnect" class="btn btn-primary sdk-only">连接 SDK 流</button>
+        <button id="btnSdkStop" class="btn sdk-only" disabled>停止</button>
+
+        <button id="btnStart" class="btn btn-primary webrtc-only hidden">打开摄像头</button>
+        <button id="btnStop" class="btn webrtc-only hidden" disabled>停止</button>
+        <button id="btnRefreshDevices" class="btn webrtc-only hidden" title="刷新设备列表">刷新设备</button>
+        <button id="btnGuide" class="btn btn-outline">驱动与桥接说明</button>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="workspace">
+      <!-- Viewport Area -->
+      <section class="viewport-panel">
+        <!-- SDK Multi-Stream View -->
+        <div id="sdkView" class="sdk-view">
+          <div class="viewport-toolbar">
+            <div class="view-modes">
+              <span class="sdk-pill" id="sdkConnPill">未连接 127.0.0.1:8081</span>
+              <span class="sdk-pill" id="sdkCenterDist">中心测距: - mm</span>
+            </div>
+            <div class="quick-actions">
+              <select id="sdkColormap" title="深度伪彩">
+                <option value="turbo" selected>伪彩: Turbo</option>
+                <option value="jet">伪彩: Jet</option>
+                <option value="gray">伪彩: 灰度</option>
+              </select>
+              <button id="btnSdkLaser" class="btn btn-sm" disabled>激光: -</button>
+              <button id="btnSdkSaveDepth" class="btn btn-sm" disabled>存深度 PNG</button>
+              <button id="btnSdkSaveIr" class="btn btn-sm" disabled>存红外 PNG</button>
+              <button id="btnSdkSaveColor" class="btn btn-sm" disabled>存彩色 PNG</button>
+            </div>
+          </div>
+
+          <div class="sdk-grid">
+            <div class="sdk-card">
+              <div class="sdk-card-head">
+                <strong>DEPTH 深度图</strong>
+                <span id="sdkDepthMeta">-</span>
+              </div>
+              <div class="sdk-canvas-wrap">
+                <canvas id="depthCanvas" width="640" height="400"></canvas>
+                <div class="depth-hud hidden" id="depthHud">X:- Y:- · Z: - mm</div>
+              </div>
+            </div>
+
+            <div class="sdk-card">
+              <div class="sdk-card-head">
+                <strong>IR 红外图</strong>
+                <span id="sdkIrMeta">-</span>
+              </div>
+              <div class="sdk-canvas-wrap">
+                <canvas id="irCanvas" width="640" height="400"></canvas>
+              </div>
+            </div>
+
+            <div class="sdk-card sdk-card-wide">
+              <div class="sdk-card-head">
+                <strong>COLOR 彩色图 (SDK)</strong>
+                <span id="sdkColorMeta">-</span>
+              </div>
+              <div class="sdk-canvas-wrap">
+                <canvas id="colorCanvas" width="640" height="480"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="sdk-controls-bar">
+            <label>最小距离 (mm) <span id="valDepthMin">200</span>
+              <input type="range" id="rngDepthMin" min="0" max="3000" step="50" value="200" />
+            </label>
+            <label>最大距离 (mm) <span id="valDepthMax">4000</span>
+              <input type="range" id="rngDepthMax" min="500" max="8000" step="100" value="4000" />
+            </label>
+            <label>红外增益 <span id="valIrGain">1.8×</span>
+              <input type="range" id="rngIrGain" min="0.5" max="6" step="0.1" value="1.8" />
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="chkCenterCross" checked /> 中心测距准星
+            </label>
+          </div>
+        </div>
+
+        <!-- Existing WebRTC View -->
+        <div id="webrtcView" class="webrtc-view hidden">
+        <div class="viewport-toolbar">
+          <div class="view-modes" role="group" aria-label="视图模式">
+            <button class="chip active" data-mode="single">单画面</button>
+            <button class="chip" data-mode="sbs">左右拆分 (SBS)</button>
+            <button class="chip" data-mode="anaglyph">红青立体</button>
+            <button class="chip" data-mode="diff">左右差异</button>
+          </div>
+
+          <div class="quick-actions">
+            <button id="btnFreeze" class="btn btn-sm" disabled>冻结帧</button>
+            <button id="btnSnapshot" class="btn btn-sm" disabled>截图 PNG</button>
+            <button id="btnRecord" class="btn btn-sm" disabled>开始录制</button>
+          </div>
+        </div>
+
+        <div class="canvas-stage" id="canvasStage">
+          <video id="videoEl" autoplay playsinline muted></video>
+          <canvas id="displayCanvas"></canvas>
+
+          <div class="empty-state" id="emptyState">
+            <div class="empty-icon">📷</div>
+            <h2>未开启视频流</h2>
+            <p>已检测到设备：<strong>Dabai DC1 (USB\VID_2BC5&amp;PID_0557)</strong></p>
+            <p class="hint">点击右上角 <strong>“打开摄像头”</strong> 并允许浏览器相机权限即可开始调试。</p>
+          </div>
+
+          <!-- Pixel Inspector HUD -->
+          <div class="pixel-hud hidden" id="pixelHud">
+            <span class="swatch" id="pixelSwatch"></span>
+            <span id="pixelCoords">X: -, Y: -</span>
+            <span id="pixelRgb">RGB(-, -, -)</span>
+            <span id="pixelHex">#------</span>
+            <span id="pixelLuma">Y: -</span>
+          </div>
+
+          <!-- Recording Badge -->
+          <div class="rec-badge hidden" id="recBadge">
+            <span class="rec-dot"></span>
+            <span id="recTimer">00:00</span>
+          </div>
+        </div>
+
+        <!-- Bottom Telemetry Bar -->
+        <div class="telemetry-bar">
+          <div class="metric">
+            <label>实际分辨率</label>
+            <span id="metaRes">-</span>
+          </div>
+          <div class="metric">
+            <label>实时帧率</label>
+            <span id="metaFps">-</span>
+          </div>
+          <div class="metric">
+            <label>设备帧率</label>
+            <span id="metaTrackFps">-</span>
+          </div>
+          <div class="metric">
+            <label>画面比例</label>
+            <span id="metaAspect">-</span>
+          </div>
+          <div class="metric">
+            <label>亮度均值</label>
+            <span id="metaLuma">-</span>
+          </div>
+          <div class="metric">
+            <label>安全上下文</label>
+            <span id="metaSecure">-</span>
+          </div>
+        </div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar Inspector -->
+      <aside class="sidebar">
+        <!-- Hardware Status Card -->
+        <div class="card">
+          <div class="card-header">
+            <h3>硬件接口状态</h3>
+            <span class="badge badge-ok" id="hwSummaryBadge">RGB · Depth/IR 均已就绪</span>
+          </div>
+          <div class="hw-list">
+            <div class="hw-item ok">
+              <div class="hw-title">
+                <span class="dot"></span>
+                <strong>Dabai DC1 (RGB UVC)</strong>
+              </div>
+              <code>VID_2BC5 &amp; PID_0557</code>
+              <span class="hw-note">正常 · 640×480 @ 30fps MJPG</span>
+            </div>
+            <div class="hw-item ok">
+              <div class="hw-title">
+                <span class="dot"></span>
+                <strong>Dabai DC1 (Depth / IR)</strong>
+              </div>
+              <code>VID_2BC5 &amp; PID_0657</code>
+              <span class="hw-note">正常 · OrbbecSDK v1.10.37 · obdrv4 4.3.0.22</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tabs -->
+        <div class="sidebar-tabs">
+          <button class="tab-btn active" data-tab="controls">相机参数</button>
+          <button class="tab-btn" data-tab="overlays">辅助叠加</button>
+          <button class="tab-btn" data-tab="histogram">直方图</button>
+          <button class="tab-btn" data-tab="log">日志</button>
+        </div>
+
+        <!-- Tab: UVC Controls -->
+        <div class="tab-panel active" id="tab-controls">
+          <div class="card">
+            <div class="card-header">
+              <h3>UVC 硬件参数</h3>
+              <button id="btnResetControls" class="link-btn" disabled>重置</button>
+            </div>
+            <div id="uvcControlsContainer" class="controls-list">
+              <p class="muted">打开摄像头后，将自动读取该设备支持的曝光、增益、白平衡、亮度、对比度等参数。</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>软件画面调整</h3>
+              <button id="btnResetTransform" class="link-btn">重置</button>
+            </div>
+            <div class="controls-list">
+              <div class="control-row toggle-row">
+                <label>水平镜像</label>
+                <input type="checkbox" id="chkMirrorH" />
+              </div>
+              <div class="control-row toggle-row">
+                <label>垂直翻转</label>
+                <input type="checkbox" id="chkMirrorV" />
+              </div>
+              <div class="control-row">
+                <div class="label-line">
+                  <label>旋转角度</label>
+                  <span id="valRotate">0°</span>
+                </div>
+                <input type="range" id="rngRotate" min="0" max="270" step="90" value="0" />
+              </div>
+              <div class="control-row">
+                <div class="label-line">
+                  <label>数字缩放</label>
+                  <span id="valZoom">1.0×</span>
+                </div>
+                <input type="range" id="rngZoom" min="1" max="4" step="0.1" value="1" />
+              </div>
+              <div class="control-row">
+                <div class="label-line">
+                  <label>左右拆分偏置</label>
+                  <span id="valSplitOffset">0 px</span>
+                </div>
+                <input type="range" id="rngSplitOffset" min="-100" max="100" step="1" value="0" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: Overlays -->
+        <div class="tab-panel" id="tab-overlays">
+          <div class="card">
+            <div class="card-header">
+              <h3>校准与辅助线</h3>
+            </div>
+            <div class="controls-list">
+              <div class="control-row toggle-row">
+                <label>中心十字准星</label>
+                <input type="checkbox" id="chkCrosshair" />
+              </div>
+              <div class="control-row toggle-row">
+                <label>三分法网格</label>
+                <input type="checkbox" id="chkGrid" />
+              </div>
+              <div class="control-row toggle-row">
+                <label>双目极线 (水平参考线)</label>
+                <input type="checkbox" id="chkEpipolar" />
+              </div>
+              <div class="control-row">
+                <div class="label-line">
+                  <label>极线间距</label>
+                  <span id="valEpipolarStep">60 px</span>
+                </div>
+                <input type="range" id="rngEpipolarStep" min="20" max="160" step="5" value="60" />
+              </div>
+              <div class="control-row toggle-row">
+                <label>像素取色器 HUD</label>
+                <input type="checkbox" id="chkPixelHud" checked />
+              </div>
+              <div class="control-row toggle-row">
+                <label>显示左右分屏标签</label>
+                <input type="checkbox" id="chkLabels" checked />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: Histogram -->
+        <div class="tab-panel" id="tab-histogram">
+          <div class="card">
+            <div class="card-header">
+              <h3>实时直方图 (RGB / Y)</h3>
+              <button id="btnToggleHist" class="link-btn">暂停更新</button>
+            </div>
+            <canvas id="histCanvas" width="320" height="160"></canvas>
+            <div class="hist-stats">
+              <div><label>平均 R</label><span id="statR">-</span></div>
+              <div><label>平均 G</label><span id="statG">-</span></div>
+              <div><label>平均 B</label><span id="statB">-</span></div>
+              <div><label>平均亮度</label><span id="statY">-</span></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: Log -->
+        <div class="tab-panel" id="tab-log">
+          <div class="card">
+            <div class="card-header">
+              <h3>调试日志</h3>
+              <button id="btnClearLog" class="link-btn">清空</button>
+            </div>
+            <div id="logBox" class="log-box"></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Driver Guide Modal -->
+  <div class="modal-backdrop hidden" id="guideModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Orbbec DaBai DC1 驱动与桥接说明</h2>
+        <button id="btnCloseGuide" class="icon-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p>当前 Windows 系统中，你的 <strong>Orbbec DaBai DC1</strong> 两个 USB 接口与官方 SDK 均已就绪：</p>
+        <ul>
+          <li><strong>RGB 彩色摄像头 (UVC)</strong>：<code>USB\VID_2BC5&amp;PID_0557</code> — <strong>状态正常</strong>（<code>640×480 @ 30fps MJPG</code>）。</li>
+          <li><strong>深度 / 红外传感器 (OpenNI 协议)</strong>：<code>USB\VID_2BC5&amp;PID_0657</code> — <strong>状态正常</strong>，已安装官方驱动 <code>obdrv4 v4.3.0.22</code>。</li>
+          <li><strong>本地 SDK 桥接服务</strong>：<code>bridge\orbbec_bridge.exe</code>（基于 <code>OrbbecSDK v1.10.37</code>），监听 <code>http://127.0.0.1:8081</code>，同时输出 Depth（<code>640×400 Y11</code>）、IR（<code>640×400 Y10</code>）、Color（<code>640×480 MJPG</code>）。</li>
+        </ul>
+
+        <h3>常见说明</h3>
+        <ol>
+          <li>启动方式：双击 <code>start.bat</code> 会同时拉起 Web 页面（<code>8080</code>）和 SDK 桥接服务（<code>8081</code>）。</li>
+          <li>停止方式：在启动窗口按 <strong><code>Ctrl+C</code> 或 <code>Q</code></strong> 即可同时停止两个服务。</li>
+          <li>模式切换：切换到 <strong>WebRTC RGB</strong> 时，页面会自动调用 <code>POST /api/pause</code> 释放摄像头占用；切回 <strong>SDK 三流</strong> 时会自动恢复。</li>
+          <li>如更换电脑后深度接口报 Error Code 28，请安装仓库 <code>drivers\SensorDriver_V4.3.0.22.exe</code> 并重新插拔 USB。</li>
+        </ol>
+
+        <div class="modal-actions">
+          <button id="btnProbeWebUsb" class="btn">检测 WebUSB 支持</button>
+          <button id="btnCopyDiag" class="btn btn-primary">复制硬件诊断信息</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

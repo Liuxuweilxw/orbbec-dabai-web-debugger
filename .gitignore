@@ -1,0 +1,16 @@
+# Third-party SDK & proprietary driver binaries
+sdk/
+drivers/
+
+# Compiled bridge binary & copied runtime DLLs
+bridge/*.exe
+bridge/*.dll
+bridge/*.lib
+bridge/Log/
+bridge/smoke_*.txt
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
