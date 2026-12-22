@@ -13,6 +13,26 @@
 - **深度 / IR 流 (OpenNI)**：`USB\VID_2BC5&PID_0657` — **正常**（已安装 `obdrv4 v4.3.0.22`）
 - **SDK 桥接服务**：`OrbbecSDK v1.10.37`，监听 `http://127.0.0.1:8081`
 
+## 从源码编译桥接服务（Windows + MinGW-w64）
+
+仓库不包含第三方 `OrbbecSDK` 源码/DLL 与私有驱动，如需自行编译 `orbbec_bridge.exe`：
+
+1. 安装 [Orbbec SDK v1.x](https://github.com/orbbec/OrbbecSDK/releases)（`win_x64_release.zip`），解压至 `sdk\OrbbecSDK_v1.10.37\`。
+2. 如设备管理器中 `USB\VID_2BC5&PID_0657` 缺少驱动，请安装 SDK 中 `Driver\` 目录下的 `SensorDriver_V4.3.0.22.exe` 并重新插拔 USB。
+3. 在 PowerShell 中运行一键编译脚本：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\bridge\build.ps1
+```
+
+也可以指定自定义 SDK 路径：
+
+```powershell
+.\bridge\build.ps1 -SdkRoot "D:\path\to\OrbbecSDK_v1.10.37\SDK"
+```
+
+也可以直接从 GitHub **Releases** 下载预编译的 `orbbec_bridge.exe`，放入 `bridge\` 目录并将官方 SDK `SDK\lib\*.dll` 复制到同目录即可运行。
+
 ## 主要功能
 
 - **SDK 三流模式（默认）**
