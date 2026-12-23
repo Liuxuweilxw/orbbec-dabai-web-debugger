@@ -919,6 +919,15 @@
   const colorCanvas = $('colorCanvas');
   const colorCtx = colorCanvas.getContext('2d');
   const depthHud = $('depthHud');
+  const pointCloudCanvas = $('pointCloudCanvas');
+  const sdkPcMeta = $('sdkPcMeta');
+  const btnPcReset = $('btnPcReset');
+  const btnPcAuto = $('btnPcAuto');
+  const btnPcExport = $('btnPcExport');
+  const rngPcSize = $('rngPcSize');
+  const valPcSize = $('valPcSize');
+  const rngPcStep = $('rngPcStep');
+  const valPcStep = $('valPcStep');
   const rngDepthMin = $('rngDepthMin');
   const valDepthMin = $('valDepthMin');
   const rngDepthMax = $('rngDepthMax');
@@ -935,6 +944,366 @@
   let lastDepthScale = 1;
   let lastColorUrl = null;
   let colorDecodeBusy = false;
+
+  // Camera depth intrinsics (updated from /api/status)
+  let depthIntrinsics = { fx: 0, fy: 0, cx: 0, cy: 0 };
+
+  // -------------------------------------------------------------------------
+  // Zero-dependency WebGL 3D Point Cloud Renderer
+  // -------------------------------------------------------------------------
+  const gl = pointCloudCanvas.getContext('webgl', { antialias: true, preserveDrawingBuffer: false });
+  let pcProg = null;
+  let pcPosBuf = null;
+  let pcColBuf = null;
+  let pcAxisPosBuf = null;
+  let pcAxisColBuf = null;
+  let pcLocPos = -1;
+  let pcLocCol = -1;
+  let pcLocMvp = null;
+  let pcLocPtSize = null;
+  let pcCount = 0;
+  let lastPcPositions = new Float32Array(0);
+  let lastPcColors = new Uint8Array(0);
+
+  // Orbit camera state
+  const pcCam = {
+    yaw: 0.25,
+    pitch: -0.15,
+    dist: 2.2,
+    panX: 0,
+    panY: 0,
+    targetZ: -1.4,
+    autoRotate: false,
+    dragging: false,
+    panning: false,
+    lastX: 0,
+    lastY: 0,
+  };
+
+  function initPointCloudGL() {
+    if (!gl) {
+      sdkPcMeta.textContent = 'WebGL 不可用';
+      return;
+    }
+    const vsSrc = `
+      attribute vec3 aPos;
+      attribute vec3 aCol;
+      uniform mat4 uMvp;
+      uniform float uPointSize;
+      varying vec3 vCol;
+      void main() {
+        gl_Position = uMvp * vec4(aPos, 1.0);
+        gl_PointSize = uPointSize;
+        vCol = aCol;
+      }
+    `;
+    const fsSrc = `
+      precision mediump float;
+      varying vec3 vCol;
+      void main() {
+        gl_FragColor = vec4(vCol, 1.0);
+      }
+    `;
+    const compile = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    pcProg = gl.createProgram();
+    gl.attachShader(pcProg, vs);
+    gl.attachShader(pcProg, fs);
+    gl.linkProgram(pcProg);
+
+    pcLocPos = gl.getAttribLocation(pcProg, 'aPos');
+    pcLocCol = gl.getAttribLocation(pcProg, 'aCol');
+    pcLocMvp = gl.getUniformLocation(pcProg, 'uMvp');
+    pcLocPtSize = gl.getUniformLocation(pcProg, 'uPointSize');
+
+    pcPosBuf = gl.createBuffer();
+    pcColBuf = gl.createBuffer();
+
+    // Coordinate axes at origin (0,0,0), 0.35m length
+    const axisLen = 0.35;
+    pcAxisPosBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pcAxisPosBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      0, 0, 0,  axisLen, 0, 0,
+      0, 0, 0,  0, axisLen, 0,
+      0, 0, 0,  0, 0, -axisLen,
+    ]), gl.STATIC_DRAW);
+
+    pcAxisColBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pcAxisColBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      1, 0.25, 0.25,  1, 0.25, 0.25, // X red
+      0.2, 0.9, 0.35, 0.2, 0.9, 0.35, // Y green
+      0.25, 0.6, 1,   0.25, 0.6, 1,   // Z blue (forward)
+    ]), gl.STATIC_DRAW);
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(0.03, 0.04, 0.06, 1.0);
+  }
+
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function buildMvp(aspect) {
+    const fov = (52 * Math.PI) / 180;
+    const near = 0.05;
+    const far = 25.0;
+    const f = 1.0 / Math.tan(fov / 2);
+    const nf = 1.0 / (near - far);
+    const proj = new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, (2 * far * near) * nf, 0,
+    ]);
+
+    const cy = Math.cos(pcCam.yaw), sy = Math.sin(pcCam.yaw);
+    const cp = Math.cos(pcCam.pitch), sp = Math.sin(pcCam.pitch);
+    const rotY = new Float32Array([
+      cy, 0, -sy, 0,
+      0, 1, 0, 0,
+      sy, 0, cy, 0,
+      0, 0, 0, 1,
+    ]);
+    const rotX = new Float32Array([
+      1, 0, 0, 0,
+      0, cp, sp, 0,
+      0, -sp, cp, 0,
+      0, 0, 0, 1,
+    ]);
+    const tCenter = new Float32Array([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, -pcCam.targetZ, 1,
+    ]);
+    const tCam = new Float32Array([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      pcCam.panX, pcCam.panY, -pcCam.dist, 1,
+    ]);
+
+    const mv = mat4Mul(tCam, mat4Mul(rotX, mat4Mul(rotY, tCenter)));
+    return mat4Mul(proj, mv);
+  }
+
+  function drawPointCloudGL() {
+    if (!gl || !pcProg) return;
+    const dpr = window.devicePixelRatio || 1;
+    const dw = Math.max(1, Math.floor(pointCloudCanvas.clientWidth * dpr));
+    const dh = Math.max(1, Math.floor(pointCloudCanvas.clientHeight * dpr));
+    if (pointCloudCanvas.width !== dw || pointCloudCanvas.height !== dh) {
+      pointCloudCanvas.width = dw;
+      pointCloudCanvas.height = dh;
+    }
+
+    gl.viewport(0, 0, dw, dh);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(pcProg);
+
+    const mvp = buildMvp(dw / dh);
+    gl.uniformMatrix4fv(pcLocMvp, false, mvp);
+    gl.uniform1f(pcLocPtSize, Number(rngPcSize.value) * dpr);
+
+    // Draw axes
+    gl.bindBuffer(gl.ARRAY_BUFFER, pcAxisPosBuf);
+    gl.enableVertexAttribArray(pcLocPos);
+    gl.vertexAttribPointer(pcLocPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, pcAxisColBuf);
+    gl.enableVertexAttribArray(pcLocCol);
+    gl.vertexAttribPointer(pcLocCol, 3, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.LINES, 0, 6);
+
+    // Draw points
+    if (pcCount > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, pcPosBuf);
+      gl.vertexAttribPointer(pcLocPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, pcColBuf);
+      gl.vertexAttribPointer(pcLocCol, 3, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, pcCount);
+    }
+  }
+
+  function updatePointCloudFromDepth(rawU16, w, h, scale) {
+    if (!gl || !pcProg) return;
+    const step = Math.max(1, Number(rngPcStep.value) || 2);
+    const dMin = Number(rngDepthMin.value);
+    const dMax = Math.max(dMin + 50, Number(rngDepthMax.value));
+    const invRange = 1.0 / (dMax - dMin);
+    const cmap = sdkColormap.value;
+
+    const fx = depthIntrinsics.fx > 10 ? depthIntrinsics.fx : w * 0.78;
+    const fy = depthIntrinsics.fy > 10 ? depthIntrinsics.fy : w * 0.78;
+    const cx = depthIntrinsics.cx > 1 ? depthIntrinsics.cx : w * 0.5;
+    const cy = depthIntrinsics.cy > 1 ? depthIntrinsics.cy : h * 0.5;
+
+    const maxPts = Math.ceil(w / step) * Math.ceil(h / step);
+    const posArr = new Float32Array(maxPts * 3);
+    const colArr = new Float32Array(maxPts * 3);
+    const colU8 = new Uint8Array(maxPts * 3);
+
+    let count = 0;
+    let sumZ = 0;
+
+    for (let v = 0; v < h; v += step) {
+      const rowOff = v * w;
+      const dy = (v - cy) / fy;
+      for (let u = 0; u < w; u += step) {
+        const mm = rawU16[rowOff + u] * scale;
+        if (mm < dMin || mm > dMax || mm <= 0) continue;
+
+        const zM = mm * 0.001;
+        const p3 = count * 3;
+        posArr[p3] = ((u - cx) / fx) * zM;
+        posArr[p3 + 1] = -dy * zM;
+        posArr[p3 + 2] = -zM;
+        sumZ += -zM;
+
+        const t = (mm - dMin) * invRange;
+        let r, g, b;
+        if (cmap === 'gray') {
+          const gv = Math.max(0, Math.min(255, Math.round(255 * (1 - t))));
+          r = gv; g = gv; b = gv;
+        } else if (cmap === 'jet') {
+          [r, g, b] = colorMapJet(t);
+        } else {
+          [r, g, b] = colorMapTurbo(t);
+        }
+        colArr[p3] = r / 255;
+        colArr[p3 + 1] = g / 255;
+        colArr[p3 + 2] = b / 255;
+        colU8[p3] = r;
+        colU8[p3 + 1] = g;
+        colU8[p3 + 2] = b;
+        count++;
+      }
+    }
+
+    pcCount = count;
+    lastPcPositions = posArr.subarray(0, count * 3);
+    lastPcColors = colU8.subarray(0, count * 3);
+
+    if (count > 0) {
+      pcCam.targetZ = sumZ / count;
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, pcPosBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, lastPcPositions, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, pcColBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, colArr.subarray(0, count * 3), gl.DYNAMIC_DRAW);
+
+    if (pcCam.autoRotate) {
+      pcCam.yaw += 0.012;
+    }
+    drawPointCloudGL();
+    sdkPcMeta.textContent = `${(count / 1000).toFixed(1)}k pts`;
+    btnPcExport.disabled = count === 0;
+  }
+
+  // Point Cloud mouse interactions
+  pointCloudCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  pointCloudCanvas.addEventListener('mousedown', (e) => {
+    pcCam.dragging = true;
+    pcCam.panning = e.button === 2 || e.shiftKey;
+    pcCam.lastX = e.clientX;
+    pcCam.lastY = e.clientY;
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!pcCam.dragging) return;
+    const dx = e.clientX - pcCam.lastX;
+    const dy = e.clientY - pcCam.lastY;
+    pcCam.lastX = e.clientX;
+    pcCam.lastY = e.clientY;
+    if (pcCam.panning) {
+      pcCam.panX += dx * 0.003 * pcCam.dist;
+      pcCam.panY -= dy * 0.003 * pcCam.dist;
+    } else {
+      pcCam.yaw += dx * 0.007;
+      pcCam.pitch = Math.max(-1.45, Math.min(1.45, pcCam.pitch + dy * 0.007));
+    }
+    drawPointCloudGL();
+  });
+  window.addEventListener('mouseup', () => { pcCam.dragging = false; });
+  pointCloudCanvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    pcCam.dist = Math.max(0.3, Math.min(10, pcCam.dist * (e.deltaY > 0 ? 1.1 : 0.91)));
+    drawPointCloudGL();
+  }, { passive: false });
+
+  btnPcReset.addEventListener('click', () => {
+    pcCam.yaw = 0.25;
+    pcCam.pitch = -0.15;
+    pcCam.dist = 2.2;
+    pcCam.panX = 0;
+    pcCam.panY = 0;
+    drawPointCloudGL();
+  });
+
+  btnPcAuto.addEventListener('click', () => {
+    pcCam.autoRotate = !pcCam.autoRotate;
+    btnPcAuto.classList.toggle('active', pcCam.autoRotate);
+  });
+
+  rngPcSize.addEventListener('input', () => {
+    valPcSize.textContent = Number(rngPcSize.value).toFixed(1);
+    drawPointCloudGL();
+  });
+  rngPcStep.addEventListener('input', () => {
+    valPcStep.textContent = rngPcStep.value;
+    if (lastDepthRaw && lastDepthW && lastDepthH) {
+      updatePointCloudFromDepth(lastDepthRaw, lastDepthW, lastDepthH, lastDepthScale);
+    }
+  });
+
+  btnPcExport.addEventListener('click', () => {
+    if (pcCount === 0) return;
+    const lines = [
+      'ply',
+      'format ascii 1.0',
+      `element vertex ${pcCount}`,
+      'property float x',
+      'property float y',
+      'property float z',
+      'property uchar red',
+      'property uchar green',
+      'property uchar blue',
+      'end_header',
+    ];
+    for (let i = 0; i < pcCount; i++) {
+      const p3 = i * 3;
+      lines.push(
+        `${lastPcPositions[p3].toFixed(4)} ${lastPcPositions[p3 + 1].toFixed(4)} ${lastPcPositions[p3 + 2].toFixed(4)} ${lastPcColors[p3]} ${lastPcColors[p3 + 1]} ${lastPcColors[p3 + 2]}`
+      );
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `dabai-cloud-${new Date().toISOString().replace(/[:.]/g, '-')}.ply`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    log(`已导出 PLY 点云 (${pcCount} 点): ${a.download}`, 'ok');
+  });
+
+  initPointCloudGL();
 
   async function switchSourceMode(mode) {
     const isSdk = mode === 'sdk';
@@ -1054,6 +1423,8 @@
       depthCtx.stroke();
       depthCtx.restore();
     }
+
+    updatePointCloudFromDepth(rawU16, w, h, scale);
   }
 
   function renderIrFrame(rawU8, w, h) {
@@ -1179,6 +1550,10 @@
           sdkLaserOn = !!st.laserOn;
           btnSdkLaser.disabled = false;
           btnSdkLaser.textContent = sdkLaserOn ? '激光: 开' : '激光: 关';
+        }
+        if (st.depth && st.depth.fx > 10) {
+          depthIntrinsics = { fx: st.depth.fx, fy: st.depth.fy, cx: st.depth.cx, cy: st.depth.cy };
+          log(`已读取深度内参: fx=${st.depth.fx.toFixed(1)} fy=${st.depth.fy.toFixed(1)} cx=${st.depth.cx.toFixed(1)} cy=${st.depth.cy.toFixed(1)}`);
         }
         log(`已连接 OrbbecSDK 桥接: ${st.name} (${st.vid}:${st.pid})`, 'ok');
       }

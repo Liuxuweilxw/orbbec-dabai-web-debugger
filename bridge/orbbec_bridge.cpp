@@ -95,6 +95,10 @@ struct DeviceState {
     bool has_color = false;
     bool laser_supported = false;
     bool laser_on = true;
+    float depth_fx = 0.0f;
+    float depth_fy = 0.0f;
+    float depth_cx = 0.0f;
+    float depth_cy = 0.0f;
     std::string last_error;
     std::mutex info_mtx;
 
@@ -215,6 +219,15 @@ static bool try_start_pipeline(ob_pipeline *pipe, bool want_depth, bool want_ir,
     check_ob_err(err, "del_cfg", true);
 
     if (!failed) {
+        ob_error *pe = nullptr;
+        ob_camera_param cam = ob_pipeline_get_camera_param(pipe, &pe);
+        if (!check_ob_err(pe, "get_camera_param", true)) {
+            std::lock_guard<std::mutex> lk(g_state.info_mtx);
+            g_state.depth_fx = cam.depthIntrinsic.fx;
+            g_state.depth_fy = cam.depthIntrinsic.fy;
+            g_state.depth_cx = cam.depthIntrinsic.cx;
+            g_state.depth_cy = cam.depthIntrinsic.cy;
+        }
         std::lock_guard<std::mutex> lk(g_state.info_mtx);
         g_state.has_depth = want_depth;
         g_state.has_ir = want_ir;
@@ -571,7 +584,11 @@ static void handle_client(SOCKET client) {
                << ",\"height\":" << g_state.depth.height
                << ",\"scale\":" << g_state.depth.scale
                << ",\"fps\":" << g_state.depth.fps
-               << ",\"frameIndex\":" << g_state.depth.index << "},"
+               << ",\"frameIndex\":" << g_state.depth.index
+               << ",\"fx\":" << g_state.depth_fx
+               << ",\"fy\":" << g_state.depth_fy
+               << ",\"cx\":" << g_state.depth_cx
+               << ",\"cy\":" << g_state.depth_cy << "},"
                << "\"ir\":{\"enabled\":" << (g_state.has_ir ? "true" : "false")
                << ",\"width\":" << g_state.ir.width
                << ",\"height\":" << g_state.ir.height

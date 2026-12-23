@@ -12,13 +12,12 @@ $BridgeProc = $null
 function Stop-AllServices {
     param($ListenerObj, $ProcObj)
     if ($ListenerObj) {
-        try { if ($ListenerObj.IsListening) { $ListenerObj.Stop() } } catch {}
+        try { if ($ListenerObj.IsListening) { $ListenerObj.Abort() } } catch {}
         try { $ListenerObj.Close() } catch {}
     }
     if ($ProcObj -and -not $ProcObj.HasExited) {
         try { Stop-Process -Id $ProcObj.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
-    # Also ensure no leftover bridge process stays attached
     Get-Process -Name 'orbbec_bridge' -ErrorAction SilentlyContinue | ForEach-Object {
         try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
@@ -62,15 +61,21 @@ try {
     $Listener.Start()
 }
 
-# Allow Ctrl+C to be intercepted cleanly in the loop
-$origTreatCtrlC = [Console]::TreatControlCAsInput
-[Console]::TreatControlCAsInput = $true
+# Handle console close / Ctrl+C reliably across CMD, PowerShell, and Windows Terminal
+$hasInteractiveConsole = $true
+$origTreatCtrlC = $false
+try {
+    $origTreatCtrlC = [Console]::TreatControlCAsInput
+    [Console]::TreatControlCAsInput = $true
+} catch {
+    $hasInteractiveConsole = $false
+}
 
 Write-Host "==============================================" -ForegroundColor Cyan
 Write-Host " Orbbec DaBai DC1 Web 调试台已启动" -ForegroundColor Green
 Write-Host " Web 界面: $Prefix" -ForegroundColor White
 Write-Host " SDK 桥接: http://127.0.0.1:$BridgePort/api/status" -ForegroundColor White
-Write-Host " 按 Ctrl+C 或 Q 立即停止全部服务" -ForegroundColor Yellow
+Write-Host " 按 Ctrl+C / Q / Esc 立即停止全部服务" -ForegroundColor Yellow
 Write-Host "==============================================" -ForegroundColor Cyan
 
 Start-Process $Prefix | Out-Null
@@ -78,13 +83,22 @@ Start-Process $Prefix | Out-Null
 $asyncResult = $null
 try {
     while ($Listener.IsListening) {
-        # Check Ctrl+C or Q key without blocking
-        if ([Console]::KeyAvailable) {
-            $key = [Console]::ReadKey($true)
-            if (($key.Modifiers -band [ConsoleModifiers]::Control -and $key.Key -eq [ConsoleKey]::C) -or
-                $key.Key -eq [ConsoleKey]::Q) {
-                Write-Host "`n正在停止 Web 服务与 OrbbecSDK 桥接..." -ForegroundColor Yellow
-                break
+        if ($hasInteractiveConsole) {
+            try {
+                $isCtrlC = $false
+                $isQuit = $false
+                while ([Console]::KeyAvailable) {
+                    $key = [Console]::ReadKey($true)
+                    $isCtrlC = (($key.Modifiers -band [ConsoleModifiers]::Control) -and $key.Key -eq [ConsoleKey]::C) -or ([int][char]$key.KeyChar -eq 3)
+                    $isQuit = ($key.Key -eq [ConsoleKey]::Q) -or ($key.Key -eq [ConsoleKey]::Escape)
+                    if ($isCtrlC -or $isQuit) {
+                        Write-Host "`n正在停止 Web 服务与 OrbbecSDK 桥接..." -ForegroundColor Yellow
+                        break
+                    }
+                }
+                if ($isCtrlC -or $isQuit) { break }
+            } catch {
+                $hasInteractiveConsole = $false
             }
         }
 
@@ -92,11 +106,16 @@ try {
             $asyncResult = $Listener.BeginGetContext($null, $null)
         }
 
-        if (-not $asyncResult.AsyncWaitHandle.WaitOne(150)) {
+        if (-not $asyncResult.AsyncWaitHandle.WaitOne(100)) {
             continue
         }
 
-        $Context = $Listener.EndGetContext($asyncResult)
+        try {
+            $Context = $Listener.EndGetContext($asyncResult)
+        } catch {
+            $asyncResult = $null
+            continue
+        }
         $asyncResult = $null
 
         $Request = $Context.Request
@@ -126,7 +145,9 @@ try {
         $Response.OutputStream.Close()
     }
 } finally {
-    [Console]::TreatControlCAsInput = $origTreatCtrlC
+    if ($hasInteractiveConsole) {
+        try { [Console]::TreatControlCAsInput = $origTreatCtrlC } catch {}
+    }
     Stop-AllServices -ListenerObj $Listener -ProcObj $BridgeProc
     Write-Host "已全部停止。" -ForegroundColor Green
 }

@@ -95,13 +95,29 @@
               </div>
             </div>
 
-            <div class="sdk-card sdk-card-wide">
+            <div class="sdk-card">
               <div class="sdk-card-head">
                 <strong>COLOR 彩色图 (SDK)</strong>
                 <span id="sdkColorMeta">-</span>
               </div>
               <div class="sdk-canvas-wrap">
                 <canvas id="colorCanvas" width="640" height="480"></canvas>
+              </div>
+            </div>
+
+            <div class="sdk-card">
+              <div class="sdk-card-head">
+                <strong>POINT CLOUD 3D 点云图</strong>
+                <div class="pc-head-actions">
+                  <span id="sdkPcMeta">- pts</span>
+                  <button id="btnPcReset" class="mini-btn" title="重置 3D 视角">重置</button>
+                  <button id="btnPcAuto" class="mini-btn" title="自动旋转">旋转</button>
+                  <button id="btnPcExport" class="mini-btn" disabled title="导出 PLY 点云文件">导出 PLY</button>
+                </div>
+              </div>
+              <div class="sdk-canvas-wrap">
+                <canvas id="pointCloudCanvas" width="640" height="400"></canvas>
+                <div class="pc-hud">左键旋转 · 右键/Shift 平移 · 滚轮缩放</div>
               </div>
             </div>
           </div>
@@ -115,6 +131,12 @@
             </label>
             <label>红外增益 <span id="valIrGain">1.8×</span>
               <input type="range" id="rngIrGain" min="0.5" max="6" step="0.1" value="1.8" />
+            </label>
+            <label>点大小 <span id="valPcSize">2.0</span>
+              <input type="range" id="rngPcSize" min="1" max="6" step="0.5" value="2" />
+            </label>
+            <label>采样步长 <span id="valPcStep">2</span>
+              <input type="range" id="rngPcStep" min="1" max="6" step="1" value="2" />
             </label>
             <label class="inline-check">
               <input type="checkbox" id="chkCenterCross" checked /> 中心测距准星
