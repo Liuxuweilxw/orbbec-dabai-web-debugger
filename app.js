@@ -615,13 +615,13 @@
     ctx.restore();
   }
 
-  function updateHistogram() {
-    const w = srcCanvas.width;
-    const h = srcCanvas.height;
+  function updateHistogram(targetCanvas = srcCanvas, targetCtx = srcCtx) {
+    const w = targetCanvas.width;
+    const h = targetCanvas.height;
     if (!w || !h) return;
 
     const sampleStep = Math.max(2, Math.floor((w * h) / 40000));
-    const img = srcCtx.getImageData(0, 0, w, h).data;
+    const img = targetCtx.getImageData(0, 0, w, h).data;
 
     const hr = new Uint32Array(256);
     const hg = new Uint32Array(256);
@@ -917,7 +917,7 @@
   const irCanvas = $('irCanvas');
   const irCtx = irCanvas.getContext('2d');
   const colorCanvas = $('colorCanvas');
-  const colorCtx = colorCanvas.getContext('2d');
+  const colorCtx = colorCanvas.getContext('2d', { willReadFrequently: true });
   const depthHud = $('depthHud');
   const pointCloudCanvas = $('pointCloudCanvas');
   const sdkPcMeta = $('sdkPcMeta');
@@ -935,6 +935,83 @@
   const rngIrGain = $('rngIrGain');
   const valIrGain = $('valIrGain');
   const chkCenterCross = $('chkCenterCross');
+  const chkSdkFlipV = $('chkSdkFlipV');
+
+  function getSdkTransform() {
+    const rot = Number(rngRotate.value) || 0;
+    const zoom = Number(rngZoom.value) || 1;
+    const flipH = chkMirrorH.checked;
+    const flipV = chkMirrorV.checked;
+    return { flipH, flipV, rot, zoom };
+  }
+
+  function applySdkCanvasTransforms() {
+    const { flipH, flipV, rot, zoom } = getSdkTransform();
+    const sx = (flipH ? -1 : 1) * zoom;
+    const sy = (flipV ? -1 : 1) * zoom;
+    const tf = `rotate(${rot}deg) scale(${sx}, ${sy})`;
+    depthCanvas.style.transform = tf;
+    irCanvas.style.transform = tf;
+    colorCanvas.style.transform = tf;
+  }
+
+  function syncFlip180Checkbox() {
+    chkSdkFlipV.checked = chkMirrorH.checked && chkMirrorV.checked;
+  }
+
+  function saveTransformState() {
+    try {
+      localStorage.setItem('dabai_tf', JSON.stringify(getSdkTransform()));
+    } catch {}
+  }
+
+  function onTransformChanged() {
+    syncFlip180Checkbox();
+    applySdkCanvasTransforms();
+    saveTransformState();
+    if (lastDepthRaw && lastDepthW && lastDepthH) {
+      updatePointCloudFromDepth(lastDepthRaw, lastDepthW, lastDepthH, lastDepthScale);
+    } else {
+      drawPointCloudGL();
+    }
+  }
+
+  // Restore saved transform (default: 180° upside-down mount = flipH & flipV)
+  try {
+    const savedTf = localStorage.getItem('dabai_tf');
+    if (savedTf) {
+      const tf = JSON.parse(savedTf);
+      chkMirrorH.checked = !!tf.flipH;
+      chkMirrorV.checked = !!tf.flipV;
+      if (tf.rot !== undefined) {
+        rngRotate.value = String(tf.rot);
+        valRotate.textContent = `${tf.rot}°`;
+      }
+      if (tf.zoom !== undefined) {
+        rngZoom.value = String(tf.zoom);
+        valZoom.textContent = `${Number(tf.zoom).toFixed(1)}×`;
+      }
+    }
+  } catch {}
+  syncFlip180Checkbox();
+  applySdkCanvasTransforms();
+
+  chkMirrorH.addEventListener('change', onTransformChanged);
+  chkMirrorV.addEventListener('change', onTransformChanged);
+  rngRotate.addEventListener('input', onTransformChanged);
+  rngZoom.addEventListener('input', onTransformChanged);
+
+  btnResetTransform.addEventListener('click', () => {
+    setTimeout(onTransformChanged, 0);
+  });
+
+  chkSdkFlipV.addEventListener('change', () => {
+    const on = chkSdkFlipV.checked;
+    chkMirrorH.checked = on;
+    chkMirrorV.checked = on;
+    onTransformChanged();
+    log(`摄像头倒装 180° 旋转已${on ? '开启' : '关闭'}。`);
+  });
 
   let sdkRunning = false;
   let sdkLaserOn = false;
@@ -1065,7 +1142,7 @@
     const fov = (52 * Math.PI) / 180;
     const near = 0.05;
     const far = 25.0;
-    const f = 1.0 / Math.tan(fov / 2);
+    const f = (1.0 / Math.tan(fov / 2)) * (Number(rngZoom.value) || 1);
     const nf = 1.0 / (near - far);
     const proj = new Float32Array([
       f / aspect, 0, 0, 0,
@@ -1076,6 +1153,14 @@
 
     const cy = Math.cos(pcCam.yaw), sy = Math.sin(pcCam.yaw);
     const cp = Math.cos(pcCam.pitch), sp = Math.sin(pcCam.pitch);
+    const rollRad = (-(Number(rngRotate.value) || 0) * Math.PI) / 180;
+    const cr = Math.cos(rollRad), sr = Math.sin(rollRad);
+    const rotZ = new Float32Array([
+      cr, sr, 0, 0,
+      -sr, cr, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    ]);
     const rotY = new Float32Array([
       cy, 0, -sy, 0,
       0, 1, 0, 0,
@@ -1101,7 +1186,7 @@
       pcCam.panX, pcCam.panY, -pcCam.dist, 1,
     ]);
 
-    const mv = mat4Mul(tCam, mat4Mul(rotX, mat4Mul(rotY, tCenter)));
+    const mv = mat4Mul(rotZ, mat4Mul(tCam, mat4Mul(rotX, mat4Mul(rotY, tCenter))));
     return mat4Mul(proj, mv);
   }
 
@@ -1166,14 +1251,16 @@
     for (let v = 0; v < h; v += step) {
       const rowOff = v * w;
       const dy = (v - cy) / fy;
+      const xSign = chkMirrorH.checked ? -1 : 1;
+      const ySign = chkMirrorV.checked ? 1 : -1;
       for (let u = 0; u < w; u += step) {
         const mm = rawU16[rowOff + u] * scale;
         if (mm < dMin || mm > dMax || mm <= 0) continue;
 
         const zM = mm * 0.001;
         const p3 = count * 3;
-        posArr[p3] = ((u - cx) / fx) * zM;
-        posArr[p3 + 1] = -dy * zM;
+        posArr[p3] = xSign * ((u - cx) / fx) * zM;
+        posArr[p3 + 1] = ySign * dy * zM;
         posArr[p3 + 2] = -zM;
         sumZ += -zM;
 
@@ -1424,7 +1511,56 @@
       depthCtx.restore();
     }
 
+    drawOverlaysOn(depthCtx, w, h);
     updatePointCloudFromDepth(rawU16, w, h, scale);
+  }
+
+  function drawOverlaysOn(targetCtx, w, h) {
+    targetCtx.save();
+
+    if (chkGrid.checked) {
+      targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      targetCtx.lineWidth = 1;
+      targetCtx.beginPath();
+      targetCtx.moveTo(w / 3, 0); targetCtx.lineTo(w / 3, h);
+      targetCtx.moveTo((w * 2) / 3, 0); targetCtx.lineTo((w * 2) / 3, h);
+      targetCtx.moveTo(0, h / 3); targetCtx.lineTo(w, h / 3);
+      targetCtx.moveTo(0, (h * 2) / 3); targetCtx.lineTo(w, (h * 2) / 3);
+      targetCtx.stroke();
+    }
+
+    if (chkEpipolar.checked) {
+      const step = Number(rngEpipolarStep.value);
+      targetCtx.strokeStyle = 'rgba(34, 197, 94, 0.45)';
+      targetCtx.lineWidth = 1;
+      targetCtx.setLineDash([6, 4]);
+      targetCtx.beginPath();
+      for (let y = step; y < h; y += step) {
+        targetCtx.moveTo(0, y);
+        targetCtx.lineTo(w, y);
+      }
+      targetCtx.stroke();
+      targetCtx.setLineDash([]);
+    }
+
+    if (chkCrosshair.checked) {
+      const cx = w / 2;
+      const cy = h / 2;
+      targetCtx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
+      targetCtx.lineWidth = 1.5;
+      targetCtx.beginPath();
+      targetCtx.moveTo(cx - 24, cy); targetCtx.lineTo(cx - 6, cy);
+      targetCtx.moveTo(cx + 6, cy); targetCtx.lineTo(cx + 24, cy);
+      targetCtx.moveTo(cx, cy - 24); targetCtx.lineTo(cx, cy - 6);
+      targetCtx.moveTo(cx, cy + 6); targetCtx.lineTo(cx, cy + 24);
+      targetCtx.stroke();
+      targetCtx.beginPath();
+      targetCtx.arc(cx, cy, 2, 0, Math.PI * 2);
+      targetCtx.fillStyle = '#f59e0b';
+      targetCtx.fill();
+    }
+
+    targetCtx.restore();
   }
 
   function renderIrFrame(rawU8, w, h) {
@@ -1443,17 +1579,20 @@
       out[idx] = v; out[idx + 1] = v; out[idx + 2] = v; out[idx + 3] = 255;
     }
     irCtx.putImageData(img, 0, 0);
+    drawOverlaysOn(irCtx, w, h);
   }
 
   depthCanvas.addEventListener('mousemove', (e) => {
-    if (!lastDepthRaw || !lastDepthW || !lastDepthH) {
+    if (!chkPixelHud.checked || !lastDepthRaw || !lastDepthW || !lastDepthH) {
       depthHud.classList.add('hidden');
       return;
     }
     const rect = depthCanvas.getBoundingClientRect();
     const x = Math.max(0, Math.min(lastDepthW - 1, Math.floor(((e.clientX - rect.left) / rect.width) * lastDepthW)));
     const y = Math.max(0, Math.min(lastDepthH - 1, Math.floor(((e.clientY - rect.top) / rect.height) * lastDepthH)));
-    const mm = Math.round(lastDepthRaw[y * lastDepthW + x] * lastDepthScale);
+    const srcX = chkMirrorH.checked ? (lastDepthW - 1 - x) : x;
+    const srcY = chkMirrorV.checked ? (lastDepthH - 1 - y) : y;
+    const mm = Math.round(lastDepthRaw[srcY * lastDepthW + srcX] * lastDepthScale);
     depthHud.textContent = `X:${x} Y:${y} · Z: ${mm > 0 ? mm + ' mm' : '无效'}`;
     depthHud.classList.remove('hidden');
   });
@@ -1489,10 +1628,100 @@
     }
   }
 
+  let sdkColorMissingCount = 0;
+  let sdkFallbackStream = null;
+  let sdkFallbackVideo = null;
+  let sdkFallbackRaf = null;
+  let sdkFallbackStarting = false;
+
+  async function startSdkFallbackColor() {
+    if (sdkFallbackStream || sdkFallbackStarting || !sdkRunning) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    sdkFallbackStarting = true;
+    try {
+      await enumerateCameras();
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const cams = devs.filter((d) => d.kind === 'videoinput');
+      const dabai = cams.find((c) => /dabai|orbbec|2bc5/i.test(c.label));
+      const constraints = {
+        audio: false,
+        video: {
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 30 },
+          ...(dabai ? { deviceId: { exact: dabai.deviceId } } : {}),
+        },
+      };
+      const s = await navigator.mediaDevices.getUserMedia(constraints);
+      if (!sdkRunning) {
+        s.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      sdkFallbackStream = s;
+      sdkFallbackVideo = document.createElement('video');
+      sdkFallbackVideo.autoplay = true;
+      sdkFallbackVideo.playsInline = true;
+      sdkFallbackVideo.muted = true;
+      sdkFallbackVideo.srcObject = s;
+      await sdkFallbackVideo.play();
+      log('SDK Color 无帧，已自动切换为浏览器 WebRTC 实时获取 RGB 彩色流。', 'ok');
+
+      const drawFallback = () => {
+        if (!sdkRunning || !sdkFallbackVideo) return;
+        sdkFallbackRaf = requestAnimationFrame(drawFallback);
+        const vw = sdkFallbackVideo.videoWidth;
+        const vh = sdkFallbackVideo.videoHeight;
+        if (!vw || !vh) return;
+        if (colorCanvas.width !== vw || colorCanvas.height !== vh) {
+          colorCanvas.width = vw;
+          colorCanvas.height = vh;
+        }
+        // Align RGB sensor baseline 180° with Depth/IR so shared transforms match identically
+        colorCtx.save();
+        colorCtx.translate(vw, vh);
+        colorCtx.scale(-1, -1);
+        colorCtx.drawImage(sdkFallbackVideo, 0, 0, vw, vh);
+        colorCtx.restore();
+        drawOverlaysOn(colorCtx, vw, vh);
+        const tr = sdkFallbackStream && sdkFallbackStream.getVideoTracks()[0];
+        const fps = tr && tr.getSettings ? tr.getSettings().frameRate : null;
+        sdkColorMeta.textContent = `${vw}×${vh} WebRTC · ${fps ? Number(fps).toFixed(1) : '30.0'} fps`;
+      };
+      sdkFallbackRaf = requestAnimationFrame(drawFallback);
+    } catch (err) {
+      log(`WebRTC 彩色兜底启动失败 (${err.name}): ${err.message}`, 'warn');
+    } finally {
+      sdkFallbackStarting = false;
+    }
+  }
+
+  function stopSdkFallbackColor() {
+    if (sdkFallbackRaf) {
+      cancelAnimationFrame(sdkFallbackRaf);
+      sdkFallbackRaf = null;
+    }
+    if (sdkFallbackStream) {
+      sdkFallbackStream.getTracks().forEach((t) => t.stop());
+      sdkFallbackStream = null;
+    }
+    if (sdkFallbackVideo) {
+      sdkFallbackVideo.srcObject = null;
+      sdkFallbackVideo = null;
+    }
+    sdkColorMissingCount = 0;
+  }
+
   async function sdkPollColor() {
-    if (colorDecodeBusy) return;
+    if (sdkFallbackStream || colorDecodeBusy) return;
     const res = await fetch(`${SDK_BASE}/api/color`, { cache: 'no-store' });
-    if (res.status !== 200) return;
+    if (res.status !== 200) {
+      sdkColorMissingCount++;
+      if (sdkColorMissingCount >= 8) {
+        startSdkFallbackColor();
+      }
+      return;
+    }
+    sdkColorMissingCount = 0;
     const fmt = res.headers.get('X-Format') || '';
     const w = Number(res.headers.get('X-Width'));
     const h = Number(res.headers.get('X-Height'));
@@ -1507,7 +1736,13 @@
           colorCanvas.width = img.width;
           colorCanvas.height = img.height;
         }
+        // Align RGB sensor baseline 180° with Depth/IR so shared transforms match identically
+        colorCtx.save();
+        colorCtx.translate(img.width, img.height);
+        colorCtx.scale(-1, -1);
         colorCtx.drawImage(img, 0, 0);
+        colorCtx.restore();
+        drawOverlaysOn(colorCtx, img.width, img.height);
         if (lastColorUrl) URL.revokeObjectURL(lastColorUrl);
         lastColorUrl = url;
         colorDecodeBusy = false;
@@ -1525,6 +1760,11 @@
     while (sdkRunning) {
       try {
         await Promise.all([sdkPollDepth(), sdkPollIr(), sdkPollColor()]);
+        const now = performance.now();
+        if (!histPaused && now - lastHistTime > 125 && colorCanvas.width > 0 && colorCanvas.height > 0) {
+          updateHistogram(colorCanvas, colorCtx);
+          lastHistTime = now;
+        }
       } catch (err) {
         sdkConnPill.textContent = '桥接断开 (请检查 orbbec_bridge.exe)';
         sdkConnPill.classList.remove('live');
@@ -1576,6 +1816,7 @@
 
   function stopSdkLoop() {
     sdkRunning = false;
+    stopSdkFallbackColor();
     btnSdkConnect.disabled = false;
     btnSdkStop.disabled = true;
     btnSdkLaser.disabled = true;
@@ -1605,8 +1846,30 @@
   });
 
   function downloadCanvasPng(canvas, prefix) {
+    const w = canvas.width;
+    const h = canvas.height;
+    if (!w || !h) return;
+
+    const { flipH, flipV, rot, zoom } = getSdkTransform();
+    const swapDims = (rot % 180) !== 0;
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = swapDims ? h : w;
+    outCanvas.height = swapDims ? w : h;
+
+    const outCtx = outCanvas.getContext('2d');
+    const sx = (flipH ? -1 : 1) * zoom;
+    const sy = (flipV ? -1 : 1) * zoom;
+    outCtx.fillStyle = '#000';
+    outCtx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+    outCtx.save();
+    outCtx.translate(outCanvas.width / 2, outCanvas.height / 2);
+    outCtx.rotate((rot * Math.PI) / 180);
+    outCtx.scale(sx, sy);
+    outCtx.drawImage(canvas, -w / 2, -h / 2, w, h);
+    outCtx.restore();
+
     const a = document.createElement('a');
-    a.href = canvas.toDataURL('image/png');
+    a.href = outCanvas.toDataURL('image/png');
     a.download = `${prefix}-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
     a.click();
     log(`已保存: ${a.download}`, 'ok');
